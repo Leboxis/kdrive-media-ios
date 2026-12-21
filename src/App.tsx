@@ -23,7 +23,10 @@ import {
 import { EASE_OUT } from "@/lib/ease";
 import {
   classifyMediaKind,
+  clearMissingThumbnailCache,
   clearNativeMediaCache,
+  clearThumbnailCache,
+  invalidateDriveCache,
   listCategoryFiles,
   listDirectoryFiles,
   listDriveCategories,
@@ -33,6 +36,7 @@ import {
   setFileFavorite,
   type KDriveCategory,
   type KDriveFileItem,
+  type KDrivePagedFiles,
 } from "@/lib/kdrive-api";
 import {
   createKDriveDirectory,
@@ -85,7 +89,10 @@ export function App() {
   const [activeTagId, setActiveTagId] = useState<number | null>(null);
 
   const [items, setItems] = useState<KDriveFileItem[]>(DEMO_ROOT_ITEMS);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   // Local favorite overrides for Demo mode
   const [demoFavOverrides, setDemoFavOverrides] = useState<Record<number, boolean>>({});
@@ -94,6 +101,10 @@ export function App() {
   const demoImportsRef = useRef<Record<number, KDriveFileItem[]>>({});
   const nextDemoImportId = useRef(-1);
   const activeUploadRef = useRef<AbortController | null>(null);
+  const viewRequestSeqRef = useRef(0);
+  const activeViewCtrlRef = useRef<AbortController | null>(null);
+  const activeAppendCtrlRef = useRef<AbortController | null>(null);
+  const prevAuthRef = useRef<{ token: string; driveId: string } | null>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
 
@@ -121,6 +132,8 @@ export function App() {
   useEffect(
     () => () => {
       activeUploadRef.current?.abort();
+      activeViewCtrlRef.current?.abort();
+      activeAppendCtrlRef.current?.abort();
       Object.values(demoImportsRef.current).flat().forEach(revokeLocalFileItem);
     },
     []
@@ -156,6 +169,21 @@ export function App() {
     });
   }, []);
 
+  // Invalidate cached views, thumbnails, and native cache when credentials or drive change
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    invalidateDriveCache();
+    clearMissingThumbnailCache();
+    const prev = prevAuthRef.current;
+    const changed =
+      prev !== null && (prev.token !== settings.token || prev.driveId !== settings.driveId);
+    prevAuthRef.current = { token: settings.token, driveId: settings.driveId };
+    if (changed) {
+      clearThumbnailCache();
+      void clearNativeMediaCache().catch(() => {});
+    }
+  }, [settingsLoaded, settings.token, settings.driveId]);
+
   // Load categories when entering Tags or switching connection
   useEffect(() => {
     if (!settingsLoaded) return;
@@ -187,34 +215,50 @@ export function App() {
     [isLiveApi, demoFavOverrides, durationCache]
   );
 
-  // Core data loader for active tab / folder / tag / search
+  const enrichedItems = useMemo(() => {
+    const mapped = applyLocalEnrichment(items);
+    if (!isLiveApi && !searchQuery.trim() && activeTab === "favorites") {
+      return mapped.filter((it) => it.is_favorite);
+    }
+    return mapped;
+  }, [items, applyLocalEnrichment, isLiveApi, searchQuery, activeTab]);
+
+  // Core data loader for active tab / folder / tag / search.
+  // Intentionally decoupled from durationCache / demoFavOverrides so discovering
+  // a video's duration never reloads or wipes out paginated pages.
   const loadCurrentView = useCallback(
-    async (signal?: AbortSignal) => {
+    async (
+      signal?: AbortSignal,
+      options?: { forceRefresh?: boolean; appendCursor?: string }
+    ) => {
       const trimmedSearch = searchQuery.trim();
+      const appendCursor = options?.appendCursor;
+      const forceRefresh = Boolean(options?.forceRefresh);
 
       if (!isLiveApi) {
-        const allDemo = applyLocalEnrichment(allDemoFiles);
+        viewRequestSeqRef.current += 1;
+        activeViewCtrlRef.current?.abort();
+        activeViewCtrlRef.current = null;
+        setNextCursor(null);
+        setHasMore(false);
+        setLoadingMore(false);
+        const allDemo = allDemoFiles;
         if (trimmedSearch) {
           const q = trimmedSearch.toLowerCase();
           setItems(allDemo.filter((it) => it.name.toLowerCase().includes(q)));
           return;
         }
         if (activeTab === "recents") {
-          setItems(
-            applyLocalEnrichment([
-              ...DEMO_ROOT_ITEMS.filter((it) => it.type === "file"),
-              ...importedFiles,
-            ])
-          );
+          setItems([...DEMO_ROOT_ITEMS.filter((it) => it.type === "file"), ...importedFiles]);
           return;
         }
         if (activeTab === "favorites") {
-          setItems(allDemo.filter((it) => it.is_favorite));
+          setItems(allDemo);
           return;
         }
         if (activeTab === "tags") {
           if (activeTagId === null) {
-            setItems(applyLocalEnrichment(DEMO_ROOT_ITEMS));
+            setItems(DEMO_ROOT_ITEMS);
           } else {
             setItems(
               allDemo.filter((it) =>
@@ -232,46 +276,86 @@ export function App() {
                 ...(DEMO_SUBFOLDERS[currentFolder.id] ?? []),
                 ...(demoImports[currentFolder.id] ?? []),
               ];
-        setItems(applyLocalEnrichment(folderItems));
+        setItems(folderItems);
         return;
       }
 
-      setLoading(true);
+      const seq = appendCursor ? viewRequestSeqRef.current : ++viewRequestSeqRef.current;
+      const ctrl = new AbortController();
+      const onOuterAbort = () => ctrl.abort();
+      if (signal) {
+        if (signal.aborted) return;
+        signal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+      if (!appendCursor) {
+        activeViewCtrlRef.current?.abort();
+        activeAppendCtrlRef.current?.abort();
+        activeAppendCtrlRef.current = null;
+        activeViewCtrlRef.current = ctrl;
+        setNextCursor(null);
+        setHasMore(false);
+        setLoadingMore(false);
+        setLoading(true);
+      } else {
+        activeAppendCtrlRef.current?.abort();
+        activeAppendCtrlRef.current = ctrl;
+        setLoadingMore(true);
+      }
+
       try {
-        let fetched: KDriveFileItem[] = [];
+        const listOpts = {
+          signal: ctrl.signal,
+          cursor: appendCursor ?? null,
+          forceRefresh,
+        };
+        let page: KDrivePagedFiles;
         if (trimmedSearch) {
-          fetched = await searchDriveFiles(
+          page = await searchDriveFiles(
             settings.token,
             settings.driveId,
             trimmedSearch,
-            signal
+            listOpts
           );
         } else if (activeTab === "recents") {
-          fetched = await listRecentFiles(settings.token, settings.driveId, signal);
+          page = await listRecentFiles(settings.token, settings.driveId, listOpts);
         } else if (activeTab === "favorites") {
-          fetched = await listFavoriteFiles(settings.token, settings.driveId, signal);
+          page = await listFavoriteFiles(settings.token, settings.driveId, listOpts);
         } else if (activeTab === "tags") {
-          fetched =
+          page =
             activeTagId !== null
-              ? await listCategoryFiles(settings.token, settings.driveId, activeTagId, signal)
-              : await listDirectoryFiles(settings.token, settings.driveId, 1, signal);
+              ? await listCategoryFiles(settings.token, settings.driveId, activeTagId, listOpts)
+              : await listDirectoryFiles(settings.token, settings.driveId, 1, listOpts);
         } else {
-          fetched = await listDirectoryFiles(
+          page = await listDirectoryFiles(
             settings.token,
             settings.driveId,
             currentFolder.id,
-            signal
+            listOpts
           );
         }
-        if (!signal?.aborted) {
-          setItems(applyLocalEnrichment(fetched));
+        if (ctrl.signal.aborted || seq !== viewRequestSeqRef.current) return;
+        if (appendCursor) {
+          setItems((prev) => {
+            const seen = new Set(prev.map((it) => it.id));
+            return [...prev, ...page.files.filter((it) => !seen.has(it.id))];
+          });
+        } else {
+          setItems(page.files);
         }
+        setNextCursor(page.cursor);
+        setHasMore(page.hasMore && Boolean(page.cursor));
       } catch (err) {
-        if (!signal?.aborted) {
+        if (!ctrl.signal.aborted && seq === viewRequestSeqRef.current) {
           toast.error(err instanceof Error ? err.message : "Erreur de chargement");
         }
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        signal?.removeEventListener("abort", onOuterAbort);
+        if (activeViewCtrlRef.current === ctrl) activeViewCtrlRef.current = null;
+        if (activeAppendCtrlRef.current === ctrl) activeAppendCtrlRef.current = null;
+        if (seq === viewRequestSeqRef.current) {
+          if (appendCursor) setLoadingMore(false);
+          else setLoading(false);
+        }
       }
     },
     [
@@ -282,16 +366,25 @@ export function App() {
       currentFolder.id,
       settings.token,
       settings.driveId,
-      applyLocalEnrichment,
       allDemoFiles,
       importedFiles,
       demoImports,
     ]
   );
 
-  // Debounce when typing search, immediate otherwise
+  // Debounce when typing search, immediate otherwise.
+  // Immediately invalidate previous view cursor/requests so stale cursors cannot fire during debounce.
   useEffect(() => {
     if (!settingsLoaded) return;
+    viewRequestSeqRef.current += 1;
+    activeViewCtrlRef.current?.abort();
+    activeAppendCtrlRef.current?.abort();
+    activeViewCtrlRef.current = null;
+    activeAppendCtrlRef.current = null;
+    setNextCursor(null);
+    setHasMore(false);
+    setLoadingMore(false);
+
     const ctrl = new AbortController();
     const delay = searchQuery.trim() ? 240 : 0;
     const timer = setTimeout(() => {
@@ -514,8 +607,8 @@ export function App() {
   );
 
   const imageItems = useMemo(
-    () => items.filter((it) => classifyMediaKind(it) === "image"),
-    [items]
+    () => enrichedItems.filter((it) => classifyMediaKind(it) === "image"),
+    [enrichedItems]
   );
 
   const handleSelectItem = useCallback((item: KDriveFileItem) => {
@@ -587,7 +680,7 @@ export function App() {
 
         {/* Pull-to-refresh main scroll container (reuses beUI PullToRefresh) */}
         <PullToRefresh
-          onRefresh={() => loadCurrentView()}
+          onRefresh={() => loadCurrentView(undefined, { forceRefresh: true })}
           labels={{ pulling: "", release: "", refreshing: "" }}
           className="flex-1 no-scrollbar"
         >
@@ -700,7 +793,7 @@ export function App() {
                 }}
               >
                 <MediaTileGrid
-                  items={items}
+                  items={enrichedItems}
                   viewMode={settings.viewMode}
                   token={settings.token}
                   driveId={settings.driveId}
@@ -708,6 +801,20 @@ export function App() {
                   loading={loading}
                   onSelect={handleSelectItem}
                 />
+                {isLiveApi && hasMore && nextCursor && !loading ? (
+                  <div className="mt-6 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={loadingMore}
+                      onClick={() => {
+                        void loadCurrentView(undefined, { appendCursor: nextCursor });
+                      }}
+                      className="cursor-pointer rounded-full border border-white/10 bg-white/[0.07] px-5 py-2 text-[13px] font-medium text-white/85 transition active:scale-95 disabled:opacity-50"
+                    >
+                      {loadingMore ? "Chargement…" : "Charger plus"}
+                    </button>
+                  </div>
+                ) : null}
               </motion.div>
             </AnimatePresence>
           </main>

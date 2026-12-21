@@ -42,6 +42,10 @@ export function SettingsSheet({
   const handleSaveConnection = () => {
     const cleanToken = tokenDraft.trim();
     const cleanDrive = driveIdDraft.trim();
+    if (cleanDrive && !/^\d+$/.test(cleanDrive)) {
+      toast.error("Drive ID invalide (chiffres uniquement)");
+      return;
+    }
     onUpdateSettings({
       token: cleanToken,
       driveId: cleanDrive,

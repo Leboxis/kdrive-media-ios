@@ -49,17 +49,23 @@ export function VideoPlayerOverlay({
   const [duration, setDuration] = useState(0);
 
   const isDemo = !isLiveApi;
+  const itemId = item?.id ?? null;
+  const itemName = item?.name ?? "";
+  const itemDuration = item?.duration;
+  const itemDemoMediaUrl = item?.demoMediaUrl;
+  const itemLastModified = item?.last_modified_at;
 
-  // Load real kDrive stream/blob when connected
+  // Load real kDrive stream/blob when connected.
+  // Depend on primitive fields so toggling favorite never restarts playback.
   useEffect(() => {
-    if (!item) return;
+    if (itemId === null) return;
     setCurrentTime(0);
-    setDuration(item.duration ?? 0);
+    setDuration(itemDuration ?? 0);
     setPlaying(true);
     setHudVisible(true);
 
     if (isDemo) {
-      setMediaUrl(item.demoMediaUrl ?? null);
+      setMediaUrl(itemDemoMediaUrl ?? null);
       setLoading(false);
       return;
     }
@@ -67,10 +73,10 @@ export function VideoPlayerOverlay({
     const ctrl = new AbortController();
     let createdUrl: string | null = null;
     setLoading(true);
-    fetchMediaUrl(token, driveId, item.id, item.name, ctrl.signal)
+    fetchMediaUrl(token, driveId, itemId, itemName, ctrl.signal, itemLastModified)
       .then((url) => {
         if (ctrl.signal.aborted) {
-          URL.revokeObjectURL(url);
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
           return;
         }
         createdUrl = url;
@@ -86,9 +92,9 @@ export function VideoPlayerOverlay({
 
     return () => {
       ctrl.abort();
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      if (createdUrl?.startsWith("blob:")) URL.revokeObjectURL(createdUrl);
     };
-  }, [item, isDemo, token, driveId]);
+  }, [itemId, itemName, itemDuration, itemDemoMediaUrl, itemLastModified, isDemo, token, driveId]);
 
   // Attach HLS if needed, otherwise native HTML5/AVPlayer source
   useEffect(() => {

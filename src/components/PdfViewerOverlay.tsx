@@ -23,20 +23,28 @@ export function PdfViewerOverlay({
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const itemId = item?.id ?? null;
+  const itemName = item?.name ?? "";
+  const itemDemoMediaUrl = item?.demoMediaUrl;
+  const itemLastModified = item?.last_modified_at;
+
   useEffect(() => {
-    if (!item) return;
+    if (itemId === null) {
+      setPdfUrl(null);
+      return;
+    }
     if (!isLiveApi) {
-      setPdfUrl(item.demoMediaUrl ?? null);
+      setPdfUrl(itemDemoMediaUrl ?? null);
       setLoading(false);
       return;
     }
     const ctrl = new AbortController();
     let createdUrl: string | null = null;
     setLoading(true);
-    fetchMediaUrl(token, driveId, item.id, item.name, ctrl.signal)
+    fetchMediaUrl(token, driveId, itemId, itemName, ctrl.signal, itemLastModified)
       .then((url) => {
         if (ctrl.signal.aborted) {
-          URL.revokeObjectURL(url);
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
           return;
         }
         createdUrl = url;
@@ -48,9 +56,9 @@ export function PdfViewerOverlay({
       });
     return () => {
       ctrl.abort();
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      if (createdUrl?.startsWith("blob:")) URL.revokeObjectURL(createdUrl);
     };
-  }, [item, isLiveApi, token, driveId]);
+  }, [itemId, itemName, itemDemoMediaUrl, itemLastModified, isLiveApi, token, driveId]);
 
   return (
     <AnimatePresence>

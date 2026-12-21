@@ -2,7 +2,7 @@ import { ChevronLeft } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { EASE_OUT, SPRING_LAYOUT } from "@/lib/ease";
-import { fetchMediaUrl, type KDriveFileItem } from "@/lib/kdrive-api";
+import { KDriveAuthError, fetchMediaUrl, fetchPreviewUrl, type KDriveFileItem } from "@/lib/kdrive-api";
 import { GlassButton } from "@/registry/opaline/ui/opaline/glass-button";
 
 export interface ImageViewerOverlayProps {
@@ -37,38 +37,68 @@ export function ImageViewerOverlay({
   const lastTapRef = useRef(0);
   const touchStartX = useRef<number | null>(null);
 
+  const currentId = current?.id ?? null;
+  const currentName = current?.name ?? "";
+  const currentMime = current?.mime_type;
+  const currentLastModified = current?.last_modified_at;
+  const currentDemoThumb = current?.demoThumb;
+
   useEffect(() => {
-    if (!current) return;
+    if (currentId === null) {
+      setSrc(null);
+      return;
+    }
     setZoomed(false);
     setHudVisible(true);
 
-    if (current.demoThumb && !isLiveApi) {
-      setSrc(current.demoThumb);
+    if (currentDemoThumb && !isLiveApi) {
+      setSrc(currentDemoThumb);
       return;
     }
 
     const ctrl = new AbortController();
     let createdUrl: string | null = null;
-    setSrc(current.demoThumb ?? null);
+    setSrc(currentDemoThumb ?? null);
 
-    fetchMediaUrl(token, driveId, current.id, current.name, ctrl.signal)
+    const isGif =
+      currentMime?.toLowerCase() === "image/gif" ||
+      currentName.toLowerCase().endsWith(".gif");
+
+    const loadImage = isGif
+      ? fetchMediaUrl(token, driveId, currentId, currentName, ctrl.signal, currentLastModified)
+      : fetchPreviewUrl(token, driveId, currentId, {
+          lastModifiedAt: currentLastModified,
+          signal: ctrl.signal,
+        }).catch((error) => {
+          if (ctrl.signal.aborted || error instanceof KDriveAuthError) throw error;
+          return fetchMediaUrl(
+            token,
+            driveId,
+            currentId,
+            currentName,
+            ctrl.signal,
+            currentLastModified
+          );
+        });
+
+    loadImage
       .then((url) => {
         if (ctrl.signal.aborted) {
-          URL.revokeObjectURL(url);
+          if (url.startsWith("blob:")) URL.revokeObjectURL(url);
           return;
         }
         createdUrl = url;
         setSrc(url);
       })
       .catch(() => {
-        // Fallback silently to thumbnail if download fails
+        // Fallback silently to thumbnail if preview and download fail
       });
 
     return () => {
       ctrl.abort();
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      if (createdUrl?.startsWith("blob:")) URL.revokeObjectURL(createdUrl);
     };
-  }, [current, isLiveApi, token, driveId]);
+  }, [currentId, currentName, currentMime, currentLastModified, currentDemoThumb, isLiveApi, token, driveId]);
 
   useEffect(() => {
     if (!current) return;

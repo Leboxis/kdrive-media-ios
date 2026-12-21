@@ -1,6 +1,6 @@
 import { FileText, Folder } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SPRING_PRESS } from "@/lib/ease";
 import {
   classifyMediaKind,
@@ -8,6 +8,9 @@ import {
   fetchThumbnailUrl,
   formatDuration,
   formatFileSize,
+  releaseThumbnailUrl,
+  retainThumbnailUrl,
+  shouldFetchThumbnail,
   type KDriveFileItem,
 } from "@/lib/kdrive-api";
 import type { ViewMode } from "@/lib/storage";
@@ -34,23 +37,54 @@ function MediaTile({
   const sizeLabel = formatFileSize(item.size);
   const durationLabel = kind === "video" ? formatDuration(item.duration) : "";
 
+  const tileRef = useRef<HTMLButtonElement | null>(null);
+  const [inView, setInView] = useState(() => typeof IntersectionObserver === "undefined");
   const [thumbUrl, setThumbUrl] = useState<string | null>(item.demoThumb ?? null);
+
+  useEffect(() => {
+    if (inView || !isLiveApi || !shouldFetchThumbnail(item)) return;
+    const node = tileRef.current;
+    if (!node || typeof IntersectionObserver === "undefined") {
+      setInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: "320px" }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [inView, isLiveApi, item.id, item.has_thumbnail, item.supported_by, item.type]);
 
   useEffect(() => {
     if (item.demoThumb) {
       setThumbUrl(item.demoThumb);
       return;
     }
-    if (!isLiveApi || kind === "dir" || !token || !driveId) {
+    if (!isLiveApi || !shouldFetchThumbnail(item) || !token || !driveId) {
       setThumbUrl(null);
       return;
     }
+    if (!inView) return;
+    setThumbUrl(null);
     const ctrl = new AbortController();
+    let retainedUrl: string | null = null;
     fetchThumbnailUrl(token, driveId, item.id, ctrl.signal).then((url) => {
-      if (!ctrl.signal.aborted && url) setThumbUrl(url);
+      if (ctrl.signal.aborted || !url) return;
+      retainThumbnailUrl(url);
+      retainedUrl = url;
+      setThumbUrl(url);
     });
-    return () => ctrl.abort();
-  }, [item.id, item.demoThumb, isLiveApi, kind, token, driveId]);
+    return () => {
+      ctrl.abort();
+      if (retainedUrl) releaseThumbnailUrl(retainedUrl);
+    };
+  }, [inView, item.id, item.demoThumb, item.has_thumbnail, item.supported_by, isLiveApi, kind, token, driveId]);
 
   const folderTint = item.color || "#60A5FA";
 
@@ -94,6 +128,7 @@ function MediaTile({
   if (viewMode === "list") {
     return (
       <motion.button
+        ref={tileRef}
         type="button"
         whileTap={{ scale: 0.975 }}
         transition={SPRING_PRESS}
@@ -120,6 +155,7 @@ function MediaTile({
 
   return (
     <motion.button
+      ref={tileRef}
       type="button"
       whileTap={{ scale: 0.96 }}
       transition={SPRING_PRESS}
