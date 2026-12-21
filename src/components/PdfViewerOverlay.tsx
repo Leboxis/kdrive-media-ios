@@ -2,7 +2,7 @@ import { ChevronLeft } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useState } from "react";
 import { EASE_OUT } from "@/lib/ease";
-import { cleanTitle, fetchMediaBlobUrl, type KDriveFileItem } from "@/lib/kdrive-api";
+import { cleanTitle, fetchMediaUrl, type KDriveFileItem } from "@/lib/kdrive-api";
 import { GlassButton } from "@/registry/opaline/ui/opaline/glass-button";
 
 export interface PdfViewerOverlayProps {
@@ -33,7 +33,7 @@ export function PdfViewerOverlay({
     const ctrl = new AbortController();
     let createdUrl: string | null = null;
     setLoading(true);
-    fetchMediaBlobUrl(token, driveId, item.id, ctrl.signal)
+    fetchMediaUrl(token, driveId, item.id, item.name, ctrl.signal)
       .then((url) => {
         if (ctrl.signal.aborted) {
           URL.revokeObjectURL(url);

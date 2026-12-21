@@ -1,4 +1,6 @@
 import { Capacitor } from "@capacitor/core";
+import { FileTransfer } from "@capacitor/file-transfer";
+import { Directory, Filesystem } from "@capacitor/filesystem";
 
 export type MediaKind = "dir" | "video" | "image" | "pdf" | "file";
 
@@ -55,6 +57,72 @@ function getBaseUrl(): string {
     return "/kdrive-api";
   }
   return "https://api.infomaniak.com";
+}
+
+const NATIVE_CACHE_ROOT = "kdrive-media";
+const NATIVE_THUMB_DIR = `${NATIVE_CACHE_ROOT}/thumbnails`;
+const NATIVE_MEDIA_DIR = `${NATIVE_CACHE_ROOT}/media`;
+
+async function ensureNativeDirectory(path: string): Promise<void> {
+  try {
+    await Filesystem.stat({ directory: Directory.Cache, path });
+  } catch {
+    try {
+      await Filesystem.mkdir({ directory: Directory.Cache, path, recursive: true });
+    } catch (mkdirError) {
+      try {
+        await Filesystem.stat({ directory: Directory.Cache, path });
+      } catch {
+        throw mkdirError;
+      }
+    }
+  }
+}
+
+async function getNativeCachedFileUrl(path: string): Promise<string | null> {
+  try {
+    await Filesystem.stat({ directory: Directory.Cache, path });
+    const { uri } = await Filesystem.getUri({ directory: Directory.Cache, path });
+    return Capacitor.convertFileSrc(uri);
+  } catch {
+    return null;
+  }
+}
+
+async function downloadNativeFile(
+  path: string,
+  url: string,
+  token: string
+): Promise<string> {
+  const parent = path.slice(0, path.lastIndexOf("/"));
+  await ensureNativeDirectory(parent);
+  const { uri } = await Filesystem.getUri({ directory: Directory.Cache, path });
+  await FileTransfer.downloadFile({
+    url,
+    path: uri,
+    headers: { Authorization: `Bearer ${token}` },
+    connectTimeout: 30_000,
+    readTimeout: 120_000,
+  });
+  return Capacitor.convertFileSrc(uri);
+}
+
+function mediaExtension(fileName?: string): string {
+  return /\.([a-z0-9]{1,10})$/i.exec(fileName ?? "")?.[1]?.toLowerCase() ?? "bin";
+}
+
+export async function clearNativeMediaCache(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+  try {
+    await Filesystem.stat({ directory: Directory.Cache, path: NATIVE_CACHE_ROOT });
+  } catch {
+    return;
+  }
+  await Filesystem.rmdir({
+    directory: Directory.Cache,
+    path: NATIVE_CACHE_ROOT,
+    recursive: true,
+  });
 }
 
 async function apiGet<T>(path: string, token: string, signal?: AbortSignal): Promise<T> {
@@ -215,6 +283,19 @@ export function getThumbnailCacheCount(): number {
   return thumbCache.size;
 }
 
+function rememberThumbnail(key: string, url: string): string {
+  if (thumbCache.size >= MAX_THUMB_CACHE) {
+    const oldestKey = thumbCache.keys().next().value;
+    if (oldestKey) {
+      const oldUrl = thumbCache.get(oldestKey);
+      if (oldUrl?.startsWith("blob:")) URL.revokeObjectURL(oldUrl);
+      thumbCache.delete(oldestKey);
+    }
+  }
+  thumbCache.set(key, url);
+  return url;
+}
+
 export async function fetchThumbnailUrl(
   token: string,
   driveId: string,
@@ -225,46 +306,53 @@ export async function fetchThumbnailUrl(
   const cached = thumbCache.get(key);
   if (cached) return cached;
 
+  const endpoint = `${getBaseUrl()}/2/drive/${driveId}/files/${fileId}/thumbnail?width=480&height=480`;
+
+  if (Capacitor.isNativePlatform()) {
+    const path = `${NATIVE_THUMB_DIR}/${driveId}-${fileId}.jpg`;
+    try {
+      const url =
+        (await getNativeCachedFileUrl(path)) ??
+        (await downloadNativeFile(path, endpoint, token));
+      if (signal?.aborted) return null;
+      return rememberThumbnail(key, url);
+    } catch {
+      return null;
+    }
+  }
+
   try {
-    const res = await fetch(
-      `${getBaseUrl()}/2/drive/${driveId}/files/${fileId}/thumbnail?width=480&height=480`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
-        signal,
-      }
-    );
+    const res = await fetch(endpoint, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
     if (!res.ok) return null;
     const blob = await res.blob();
     if (!blob.size) return null;
-    const objectUrl = URL.createObjectURL(blob);
-    if (thumbCache.size >= MAX_THUMB_CACHE) {
-      const oldestKey = thumbCache.keys().next().value;
-      if (oldestKey) {
-        const oldUrl = thumbCache.get(oldestKey);
-        if (oldUrl) URL.revokeObjectURL(oldUrl);
-        thumbCache.delete(oldestKey);
-      }
-    }
-    thumbCache.set(key, objectUrl);
-    return objectUrl;
+    return rememberThumbnail(key, URL.createObjectURL(blob));
   } catch {
     return null;
   }
 }
 
-export async function fetchMediaBlobUrl(
+export async function fetchMediaUrl(
   token: string,
   driveId: string,
   fileId: number,
+  fileName?: string,
   signal?: AbortSignal
 ): Promise<string> {
-  const res = await fetch(
-    `${getBaseUrl()}/2/drive/${driveId}/files/${fileId}/download`,
-    {
-      headers: { Authorization: `Bearer ${token}` },
-      signal,
-    }
-  );
+  const endpoint = `${getBaseUrl()}/2/drive/${driveId}/files/${fileId}/download`;
+
+  if (Capacitor.isNativePlatform()) {
+    const path = `${NATIVE_MEDIA_DIR}/${driveId}-${fileId}-${Date.now()}.${mediaExtension(fileName)}`;
+    return downloadNativeFile(path, endpoint, token);
+  }
+
+  const res = await fetch(endpoint, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal,
+  });
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }

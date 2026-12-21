@@ -2,7 +2,7 @@ import { ChevronLeft } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { EASE_OUT, SPRING_LAYOUT } from "@/lib/ease";
-import { fetchMediaBlobUrl, type KDriveFileItem } from "@/lib/kdrive-api";
+import { fetchMediaUrl, type KDriveFileItem } from "@/lib/kdrive-api";
 import { GlassButton } from "@/registry/opaline/ui/opaline/glass-button";
 
 export interface ImageViewerOverlayProps {
@@ -51,7 +51,7 @@ export function ImageViewerOverlay({
     let createdUrl: string | null = null;
     setSrc(current.demoThumb ?? null);
 
-    fetchMediaBlobUrl(token, driveId, current.id, ctrl.signal)
+    fetchMediaUrl(token, driveId, current.id, current.name, ctrl.signal)
       .then((url) => {
         if (ctrl.signal.aborted) {
           URL.revokeObjectURL(url);

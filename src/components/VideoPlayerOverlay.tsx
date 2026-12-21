@@ -6,7 +6,7 @@ import { FluidSlider } from "@/components/motion/range-slider-fluid";
 import { EASE_OUT } from "@/lib/ease";
 import {
   cleanTitle,
-  fetchMediaBlobUrl,
+  fetchMediaUrl,
   formatDuration,
   type KDriveFileItem,
 } from "@/lib/kdrive-api";
@@ -67,7 +67,7 @@ export function VideoPlayerOverlay({
     const ctrl = new AbortController();
     let createdUrl: string | null = null;
     setLoading(true);
-    fetchMediaBlobUrl(token, driveId, item.id, ctrl.signal)
+    fetchMediaUrl(token, driveId, item.id, item.name, ctrl.signal)
       .then((url) => {
         if (ctrl.signal.aborted) {
           URL.revokeObjectURL(url);

@@ -23,6 +23,7 @@ import {
 import { EASE_OUT } from "@/lib/ease";
 import {
   classifyMediaKind,
+  clearNativeMediaCache,
   listCategoryFiles,
   listDirectoryFiles,
   listDriveCategories,
@@ -124,6 +125,12 @@ export function App() {
     },
     []
   );
+
+  useEffect(() => {
+    void clearNativeMediaCache().catch((error) => {
+      console.warn("Impossible de vider le cache média natif.", error);
+    });
+  }, []);
 
   // Hydrate persisted settings & configure iOS status bar
   useEffect(() => {
